@@ -17,6 +17,9 @@
 #   补丁 K - 工具 required 参数修复 (GitHub #37645)
 #           patchToolSchemaForClaudeCompatibility 添加别名时清空了 required[]，
 #           导致非 Claude 模型（如 Kimi K2.5）认为所有参数可选，发送空 {} 参数
+#   补丁 L - Kimi 流式解析修复 (backport PR #54491)
+#           tryParseMalformedToolCallArguments 合法 JSON 解析成功后返回 undefined，
+#           触发 clearToolCallArgumentsInMessage 清空参数为 {}
 # ============================================================
 
 set -euo pipefail
@@ -54,7 +57,7 @@ PATCHED_COUNT=0
 SKIPPED_COUNT=0
 FAILED_COUNT=0
 
-echo -e "${YELLOW}[1/5] 正在查找需要补丁的 dist 文件...${NC}"
+echo -e "${YELLOW}[1/6] 正在查找需要补丁的 dist 文件...${NC}"
 
 # 查找包含补丁 B 特征字符串的所有 JS 文件
 TARGET_FILES=$(grep -rl 'auditContext: params.auditContext ?? "memory-remote"' dist/*.js 2>/dev/null || true)
@@ -84,7 +87,7 @@ echo ""
 # 应用补丁
 # ============================================================
 
-echo -e "${YELLOW}[2/5] 正在应用补丁 B/I（合并目标文件）...${NC}"
+echo -e "${YELLOW}[2/6] 正在应用补丁 B/I（合并目标文件）...${NC}"
 echo ""
 
 for FILE in $TARGET_FILES; do
@@ -168,7 +171,7 @@ echo ""
 # ============================================================
 
 echo ""
-echo -e "${YELLOW}[3/5] 正在应用补丁 J（session reset 修复）...${NC}"
+echo -e "${YELLOW}[3/6] 正在应用补丁 J（session reset 修复）...${NC}"
 
 # 补丁 J 特征：initSessionState 中的 evaluateSessionFreshness
 PATCH_J_SEARCH='const freshEntry = entry ? evaluateSessionFreshness({'
@@ -217,7 +220,7 @@ fi
 # ============================================================
 
 echo ""
-echo -e "${YELLOW}[4/5] 检查 Patch I 独立目标文件（v3.28+ 拆分文件布局）...${NC}"
+echo -e "${YELLOW}[4/6] 检查 Patch I 独立目标文件（v3.28+ 拆分文件布局）...${NC}"
 
 PATCH_I_STANDALONE=$(grep -rl 'path\.join(this\.workspaceDir, "memory", "\*\*", "\*\.md")' dist/*.js 2>/dev/null || true)
 
@@ -274,7 +277,7 @@ fi
 # ============================================================
 
 echo ""
-echo -e "${YELLOW}[5/5] 正在应用补丁 K（工具 required 参数修复）...${NC}"
+echo -e "${YELLOW}[5/6] 正在应用补丁 K（工具 required 参数修复）...${NC}"
 
 # 补丁 K 特征：splice(idx, 1) 在 addClaudeParamAliasesToSchema 附近
 # 已打补丁后的特征：splice(idx, 1, alias)
@@ -315,6 +318,64 @@ else
     echo "  未找到 addClaudeParamAliasesToSchema 函数（文件布局可能已变）"
 fi
 
+# ============================================================
+# 补丁 L: Kimi 流式解析修复 (backport PR #54491)
+# 目标：tryParseMalformedToolCallArguments 中 JSON.parse 成功后返回 undefined
+# 修复：合法 JSON 返回 { args: parsed, trailingSuffix: "" } 而非 undefined
+# ============================================================
+
+echo ""
+echo -e "${YELLOW}[6/6] 正在应用补丁 L（Kimi 流式解析修复）...${NC}"
+
+# 补丁 L 特征：JSON.parse(raw); return; （合法 JSON 直接 return 不带值）
+# 已打补丁后的特征：const parsed = JSON.parse(raw);
+PATCH_L_SEARCH='JSON.parse(raw);'
+PATCH_L_APPLIED='const parsed = JSON.parse(raw);'
+
+# 补丁 L 和补丁 K 在同一个文件中（auth-profiles-*.js）
+PATCH_L_FILES=$(grep -rl 'function tryParseMalformedToolCallArguments' dist/*.js 2>/dev/null || true)
+
+if [ -n "$PATCH_L_FILES" ]; then
+    for FILE in $PATCH_L_FILES; do
+        FILENAME=$(basename "$FILE")
+        echo -n "  处理 $FILENAME (Patch L) ... "
+
+        if grep -q "$PATCH_L_APPLIED" "$FILE" 2>/dev/null; then
+            echo -e "[L:已存在] ${YELLOW}(跳过)${NC}"
+        elif grep -q 'JSON\.parse(raw);' "$FILE" 2>/dev/null; then
+            # 创建备份
+            if [ ! -f "${FILE}.bak.pre-patch-l" ]; then
+                cp "$FILE" "${FILE}.bak.pre-patch-l"
+            fi
+
+            # 修复：合法 JSON 解析成功后返回解析结果，而非 undefined
+            # 原始代码（两行）：
+            #   JSON.parse(raw);
+            #   return;
+            # 替换为（两行）：
+            #   const parsed = JSON.parse(raw);
+            #   return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? { args: parsed, trailingSuffix: "" } : void 0;
+            sed -i.tmp 's/JSON\.parse(raw);/const parsed = JSON.parse(raw);/' "$FILE"
+            # 注意：只替换紧跟在 JSON.parse(raw) 后面的 return;（在 try 块内）
+            # 使用 perl 做精确替换：匹配 "const parsed = JSON.parse(raw);\n\t\treturn;" 模式
+            perl -i -0pe 's/const parsed = JSON\.parse\(raw\);\n\t\treturn;/const parsed = JSON.parse(raw);\n\t\treturn parsed \&\& typeof parsed === "object" \&\& !Array.isArray(parsed) ? { args: parsed, trailingSuffix: "" } : void 0;/' "$FILE"
+            rm -f "${FILE}.tmp"
+
+            if grep -q 'trailingSuffix: ""' "$FILE" 2>/dev/null; then
+                PATCHED_COUNT=$((PATCHED_COUNT + 1))
+                echo -e "[L:已应用] ${GREEN}✓${NC}"
+            else
+                echo -e "[L:失败] ${RED}✗${NC}"
+                FAILED_COUNT=$((FAILED_COUNT + 1))
+            fi
+        else
+            echo -e "[L:未找到目标] ${YELLOW}(跳过)${NC}"
+        fi
+    done
+else
+    echo "  未找到 tryParseMalformedToolCallArguments 函数（文件布局可能已变）"
+fi
+
 echo ""
 echo "============================================================"
 echo -e "最终结果："
@@ -324,5 +385,5 @@ if [ $FAILED_COUNT -gt 0 ]; then
 fi
 echo "============================================================"
 echo ""
-echo "提示：如需还原补丁，可用 .bak.pre-patch-bi / .bak.pre-patch-i / .bak.pre-patch-k 备份文件"
+echo "提示：如需还原补丁，可用 .bak.pre-patch-bi / .bak.pre-patch-i / .bak.pre-patch-k / .bak.pre-patch-l 备份文件"
 echo "  示例: for f in dist/*.bak.pre-patch-bi dist/*.bak.pre-patch-i; do [ -f \"\$f\" ] && cp \"\$f\" \"\${f%.bak.*}\"; done"
